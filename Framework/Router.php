@@ -36,7 +36,7 @@
         }
 
         public function post(string $uri, string $controller){
-            $this->registerRoute('POST', $uri, $controller);
+            return $this->registerRoute('POST', $uri, $controller);
         }
 
 

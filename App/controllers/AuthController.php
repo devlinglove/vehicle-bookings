@@ -72,7 +72,7 @@ class AuthController
                 'email' => $dbUser->email,
                 'username' => $dbUser->username
             ]);
-            redirect('/transporters');
+            redirect(\Framework\Middleware\Authorize::intendedUrl('/'));
         }
 
         if(!password_verify($user['password'], $dbUser->password)){
@@ -145,10 +145,11 @@ class AuthController
         Session::set('user', [
             'userId' => $userId,
             'email' => $user['email'],
-            'name' => $user['name']
+            'name' => $user['name'],
+            'username' => $user['name']
         ]);
 
-        redirect("/");
+        redirect(\Framework\Middleware\Authorize::intendedUrl('/'));
         
     }
 
@@ -159,7 +160,7 @@ class AuthController
         $params = session_get_cookie_params();
         setcookie('PHPSESSID', '', time() - 86400, $params['path'], $params['domain']);
 
-        redirect('/');
+        redirect('/auth/login');
     }
 
     public function profile()

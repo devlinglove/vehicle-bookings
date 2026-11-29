@@ -169,7 +169,7 @@ $backUrl = '/trip?id=' . (int) $trip->trip_id;
             </div>
 
             <!-- ============ Payment ============ -->
-            <div class="bg-white border border-gray-200 rounded-xl shadow-sm p-5 sm:p-6">
+            <!-- <div class="bg-white border border-gray-200 rounded-xl shadow-sm p-5 sm:p-6">
                 <h3 class="text-xl font-bold">Payment</h3>
 
                 <label class="mt-5 flex cursor-pointer items-start gap-4 rounded-xl border-2 border-green-600 bg-green-50 p-4">
@@ -196,7 +196,8 @@ $backUrl = '/trip?id=' . (int) $trip->trip_id;
                     </label>
                     <?= $err('easypaisa_number') ?>
                 </div>
-            </div>
+            </div> -->
+
         </div>
 
         <!-- ============ Ticket summary ============ -->
@@ -311,7 +312,7 @@ $backUrl = '/trip?id=' . (int) $trip->trip_id;
 
                 <button type="submit" id="pay-button"
                     class="mt-5 w-full rounded-lg bg-blue-600 px-4 py-3 font-semibold text-white transition hover:bg-blue-700 focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-200 disabled:cursor-not-allowed disabled:bg-gray-400">
-                    Pay Rs. <?= number_format($amount) ?> with Easypaisa
+                    Pay Rs. <?= number_format($amount) ?>
                 </button>
 
                 <!-- <a href="/selection?trip_id=<?= (int) $trip->trip_id ?>&booking_id=<?= (int) $booking->booking_id ?>"
@@ -324,7 +325,7 @@ $backUrl = '/trip?id=' . (int) $trip->trip_id;
                         <rect x="5" y="11" width="14" height="10" rx="2" />
                         <path d="M8 11V7a4 4 0 0 1 8 0v4" />
                     </svg>
-                    Payment is processed by Easypaisa.
+                    Payment is processed by voucher / safepay.
                 </p>
                 <p class="mt-1 text-center text-xs text-gray-500">
                     By paying you agree to the

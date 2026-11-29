@@ -257,10 +257,21 @@ class TripsController
 
         $seats = $this->db->query($sql, $params)->fetchAll();
 
+        // Seats this visitor still holds (e.g. they reloaded, or closed and
+        // reopened the browser before the hold ran out) go back in "Your seats".
+        $stmt = $this->db->getConn()->prepare("
+            SELECT trip_seat_id, trip_id, seat_number, fare, status
+            FROM trip_seats
+            WHERE trip_id = ? AND status = 'hold' AND held_by = ? AND locked_until > NOW()
+            ORDER BY seat_number
+        ");
+        $stmt->execute([(int) $id, holdToken()]);
+
         loadView('trips/show', [
-            'seats' => $seats,
+            'seats'   => $seats,
+            'mySeats' => $stmt->fetchAll(),
             'trip_id' => $id,
-            'trip' => $trip
+            'trip'    => $trip
         ]);
     }
 
@@ -273,7 +284,7 @@ class TripsController
 
     function checkout(){
         $bookingId = (int) ($_GET['booking'] ?? 0);
-        $holder    = Session::get('hold_token');
+        $holder    = holdToken();
         $userId    = Session::get('user')['userId'] ?? null;
 
 
@@ -361,7 +372,7 @@ class TripsController
         $userId    = $user['userId'] ?? null;
 
         $tripId = (int) ($_POST['trip_id'] ?? 0);
-        $holder = Session::get('hold_token');
+        $holder = holdToken();
 
         //dd($holder);
 

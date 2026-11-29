@@ -1,4 +1,5 @@
 <?php loadPartialView('header'); ?>
+<?php loadPartialView('navbar'); ?>
 
 <section class="flex justify-center items-center mt-20 mb-10">
 

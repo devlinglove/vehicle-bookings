@@ -2,6 +2,7 @@
 
 /**
  * @var array  $seats
+ * @var array  $mySeats  seats this visitor still holds (restored into "Your seats")
  * @var int    $trip_id
  * @var object $trip
  */
@@ -32,9 +33,7 @@ if (!empty($trip->vehicle_number)) {
 
 $fare = isset($trip->fare) ? (float) $trip->fare : null;
 
-if (!Session::has('hold_token')) {
-  Session::set('hold_token', bin2hex(random_bytes(32)));
-}
+$myIds = array_map(fn($s) => (int) $s->trip_seat_id, $mySeats ?? []);
 
 //var_dump('token', Session::get('hold_token'))
 
@@ -113,12 +112,13 @@ if (!Session::has('hold_token')) {
         <div class="seat-grid grid grid-cols-[repeat(2,minmax(0,1fr))_1.25rem_repeat(2,minmax(0,1fr))] gap-2 [&>*:nth-child(4n+3)]:col-start-4">
           <?php foreach ($seats as $seat) : ?>
             <?php
-            $locked = in_array($seat->status, ['booked', 'reserved', 'hold'], true);
-            $label  = 'Seat ' . $seat->seat_number . ', ' . ($locked ? ($seat->status === 'hold' ? 'on hold' : 'booked') : 'available');
+            $mine   = in_array((int) $seat->trip_seat_id, $myIds, true);
+            $locked = !$mine && in_array($seat->status, ['booked', 'reserved', 'hold'], true);
+            $label  = 'Seat ' . $seat->seat_number . ', ' . ($mine ? 'your seat' : ($locked ? ($seat->status === 'hold' ? 'on hold' : 'booked') : 'available'));
             ?>
             <button
               type="button"
-              class="<?= htmlspecialchars(seatClass($seat->status)) ?>"
+              class="<?= htmlspecialchars(seatClass($seat->status, $mine)) ?>"
               data-seat-id="<?= (int) $seat->trip_seat_id ?>"
               aria-label="<?= htmlspecialchars($label) ?>"
               <?= $locked ? 'disabled' : '' ?>>
@@ -161,10 +161,10 @@ if (!Session::has('hold_token')) {
           </button>
         </form>
 
-         <a href="/checkout/selection"
+         <!-- <a href="/checkout/selection"
             class="inline-block bg-green-500 hover:bg-green-600 text-white font-semibold px-4 py-2 rounded-lg transition duration-200 mb-6">
             Selection Checkout
-        </a>
+        </a> -->
 
         
 
@@ -203,7 +203,14 @@ if (!Session::has('hold_token')) {
 <?php if (!Session::has('csrf_token')) Session::set('csrf_token', bin2hex(random_bytes(32))); ?>
 <script>
   window.tripId = <?= (int) $trip_id ?>;
-  window.holdToken = <?= json_encode(Session::get('hold_token')) ?>;
+  window.holdToken = <?= json_encode(holdToken()) ?>;
+  window.mySeats = <?= json_encode(array_map(fn($s) => [
+    'trip_seat_id' => (int) $s->trip_seat_id,
+    'trip_id'      => (int) $s->trip_id,
+    'seat_number'  => $s->seat_number,
+    'fare'         => (float) $s->fare,
+    'status'       => 'hold',
+  ], $mySeats ?? [])) ?>;
   window.csrfToken = <?= json_encode(Session::get('csrf_token')) ?>;
 </script>
 <?php loadPartialView('footer', ['pageScripts' => ['trip-show.js']]); ?>

@@ -27,6 +27,14 @@ $seatCount = count($seats);
             Choose how you'd like to pay for your seats.
         </p>
 
+        <?php $checkoutError = Framework\Session::get('checkout_error'); ?>
+        <?php if ($checkoutError) : ?>
+            <?php Framework\Session::clear('checkout_error'); ?>
+            <div class="mb-6 rounded-xl border border-red-200 bg-red-50 p-4 text-sm font-medium text-red-700" role="alert">
+                <?= htmlspecialchars($checkoutError) ?>
+            </div>
+        <?php endif; ?>
+
         <!-- Payment methods -->
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
 

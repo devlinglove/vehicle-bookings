@@ -4,6 +4,7 @@ namespace App\Controllers;
 
 use Exception;
 use finfo;
+use Framework\BookingService;
 use Framework\Database;
 use Framework\Pay;
 use Framework\PayFastService;
@@ -43,7 +44,7 @@ class HomeController
         $userId    = $user['userId'] ?? null;
 
         $tripId = (int) ($_POST['trip_id'] ?? 0);
-        $holder = Session::get('hold_token');
+        $holder = holdToken();
 
         //dd($holder);
 
@@ -101,13 +102,14 @@ class HomeController
                 }
 
                 $stmt = $conn->prepare("
-                    INSERT INTO bookings (trip_id, user_id, amount, status, expires_at)
-                    VALUES (?, ?, ?, 'pending', DATE_ADD(NOW(), INTERVAL 10 MINUTE))
+                    INSERT INTO bookings (trip_id, user_id, hold_token, amount, status, expires_at)
+                    VALUES (?, ?, ?, ?, 'pending', DATE_ADD(NOW(), INTERVAL 10 MINUTE))
                 ");
 
                 $stmt->execute([
                     $tripId,
                     $userId,
+                    $holder,
                     $amount
                 ]);
 
@@ -253,7 +255,7 @@ class HomeController
 
     function checkout(){
         $bookingId = (int) ($_GET['booking'] ?? 0);
-        $holder    = Session::get('hold_token');
+        $holder    = holdToken();
         $userId    = Session::get('user')['userId'] ?? null;
 
 
@@ -355,31 +357,100 @@ class HomeController
     //     return $booking;
     // }
 
+    /**
+     * True when the current visitor may act on this booking
+     * (same session that created it, or the logged-in owner).
+     */
     
+    private function ownsBooking(object $booking): bool
+    {
+        $bookingId = (int) $booking->booking_id;
+        $userId    = Session::get('user')['userId'] ?? null;
 
-    public function voucher(){
-        $bookingId = (int)($_GET['booking_id'] ?? null);
-        $user      = Session::get('user');
-        $userId    = $user['userId'] ?? null;
-    
+        return (int) Session::get('booking_id') === $bookingId
+            || in_array($bookingId, Session::get('voucher_bookings', []), true)
+            || ($userId && (int) $booking->user_id === (int) $userId);
+    }
 
-        $booking = $this->getBooking($bookingId, $userId);
+    /**
+     * Voucher booking + the review state of its receipt (payments row), or null.
+     */
+    private function findVoucherBooking(int $bookingId)
+    {
+        $stmt = $this->db->getConn()->prepare("
+            SELECT
+                b.booking_id, b.trip_id, b.user_id, b.amount, b.status,
+                b.order_ref, b.payment_method, b.transaction_id,
+                b.attachment_url, b.expires_at,
+                TIMESTAMPDIFF(SECOND, NOW(), b.expires_at) AS seconds_left,
+                p.status AS review_status, p.review_note
+            FROM bookings b
+            LEFT JOIN payments p ON p.tracker = b.order_ref AND p.gateway = 'voucher'
+            WHERE b.booking_id = ?
+        ");
+        $stmt->execute([$bookingId]);
+        $booking = $stmt->fetch();
 
-        if (!$booking) {
-            http_response_code(404);
+        if (!$booking || $booking->payment_method !== 'voucher' || !$booking->order_ref) {
+            return null;
         }
-        
-        loadView('payments/voucher', [
-            'booking' => $booking
-        ]);
 
+        return $booking;
+    }
+
+    /**
+     * All seats in a booking, whatever their current status.
+     */
+    private function getVoucherSeats(int $bookingId): array
+    {
+        $stmt = $this->db->getConn()->prepare("
+            SELECT ts.trip_seat_id, ts.seat_number
+            FROM booking_seats bs
+            JOIN trip_seats ts ON ts.trip_seat_id = bs.trip_seat_id
+            WHERE bs.booking_id = ?
+            ORDER BY ts.seat_number
+        ");
+        $stmt->execute([$bookingId]);
+
+        return $stmt->fetchAll();
+    }
+
+    public function voucher()
+    {
+        $bookingId = (int) ($_GET['booking_id'] ?? 0);
+
+        $booking = $bookingId ? $this->findVoucherBooking($bookingId) : null;
+
+        if (!$booking || !$this->ownsBooking($booking)) {
+            return failTo('/trips', 'We could not find that voucher.');
+        }
+
+        // Deadline passed without a receipt: the voucher is dead and the
+        // socket server has already released (or will release) the seats.
+        if ($booking->status === 'awaiting_payment' && !$booking->review_status && (int) $booking->seconds_left <= 0) {
+            $this->db->getConn()
+                ->prepare("UPDATE bookings SET status = 'expired' WHERE booking_id = ? AND status = 'awaiting_payment'")
+                ->execute([$bookingId]);
+            $booking->status = 'expired';
+        }
+
+        $trip  = $this->getTripDetails((int) $booking->trip_id);
+        $seats = $this->getVoucherSeats($bookingId);
+
+        loadView('payments/voucher', [
+            'booking'     => $booking,
+            'trip'        => $trip,
+            'seats'       => $seats,
+            'bank'        => require basePath('config/voucher.php'),
+            'secondsLeft' => max(0, (int) $booking->seconds_left),
+        ]);
     }
 
     public function selection()
     {
         $bookingId = $_GET['booking_id'] ?? null;
         $tripId = $_GET['trip_id'] ?? null;
-        $holder    = Session::get('hold_token');
+        $holder    = holdToken();
         $user      = Session::get('user');
         $userId    = $user['userId'] ?? null;
 
@@ -417,7 +488,7 @@ class HomeController
         $pdo = $this->db->getConn();
 
         // 1. Find OUR payment first, so unknown trackers never reach Safepay's API
-        $stmt = $pdo->prepare("SELECT payment_id, booking_id, status FROM payments WHERE tracker = ?");
+        $stmt = $pdo->prepare("SELECT payment_id, booking_id, status FROM payments WHERE tracker = ? AND gateway = 'safepay'");
         $stmt->execute([$tracker]);
         $payment = $stmt->fetch();
 
@@ -425,128 +496,70 @@ class HomeController
             return failTo('/trips', 'We could not find that payment.');
         }
 
+        $bookingId = (int) $payment->booking_id;
+
         // 2. Already processed (page refreshed, or the webhook got there first)
         if ($payment->status === 'paid') {
-            return $this->showResult($pdo, (int) $payment->booking_id, $tracker);
+            return $this->showResult($bookingId, $tracker);
         }
 
-        $state = '';
-
+        // 3. Ask Safepay whether the money actually arrived. On an API error we
+        //    show the "still processing" state instead of a crash.
         try {
             $state = $this->paymentService->fetchTrackerInfo($tracker);
         } catch (\Throwable $e) {
             error_log('[safepay] tracker check failed: ' . $e->getMessage());
-            throw $e;
+            $state = null;
         }
 
+        // 4. Paid: book the seats and issue the tickets
         if ($state === 'TRACKER_ENDED') {
             try {
-                $this->markPaid($pdo, (int) $payment->booking_id, $tracker);
+                (new BookingService($pdo))->confirmPayment($bookingId, $tracker);
             } catch (\Throwable $e) {
-                error_log('[safepay] markPaid failed for booking ' . $payment->booking_id . ': ' . $e);
+                error_log('[safepay] confirmPayment failed for booking ' . $bookingId . ': ' . $e);
             }
         }
 
-        return $this->showResult($pdo, (int) $payment->booking_id, $tracker);
-
+        return $this->showResult($bookingId, $tracker);
     }
 
-    private function markPaid(PDO $pdo, int $bookingId, string $tracker): string
+    /**
+     * Ticket page for a booking the visitor owns (online or voucher).
+     */
+    public function ticket()
     {
-        $pdo->beginTransaction();
+        $bookingId = (int) ($_GET['booking_id'] ?? 0);
 
-        try {
-            // Lock the booking so the success page and the webhook can't both process it
-            $stmt = $pdo->prepare("
-            SELECT booking_id, status, hold_token
-            FROM bookings WHERE booking_id = ? FOR UPDATE
-        ");
-            $stmt->execute([$bookingId]);
-            $booking = $stmt->fetch();
-
-            if (!$booking) {
-                throw new \RuntimeException("Booking {$bookingId} not found");
-            }
-
-            if (in_array($booking->status, ['paid', 'refund_required'], true)) {
-                $pdo->commit();
-                return $booking->status;
-            }
-
-            // Lock this booking's seats
-            $stmt = $pdo->prepare("
-            SELECT ts.trip_seat_id, ts.status, ts.held_by
-                FROM booking_seats bs
-                JOIN trip_seats ts ON ts.trip_seat_id = bs.trip_seat_id
-                WHERE bs.booking_id = ?
-            FOR UPDATE
-        ");
-            $stmt->execute([$bookingId]);
-            $seats = $stmt->fetchAll();
-
-             // Validate all seats
-            $allOurs = !empty($seats);
-
-            foreach ($seats as $seat) {
-                if ($seat->status !== 'available' && !($seat->status === 'hold' && $seat->held_by === $booking->hold_token)) {
-                    $allOurs = false;
-                    break;
-                }
-            }
-
-            // The money was received either way
-            $pdo->prepare("UPDATE payments SET status = 'paid', paid_at = NOW() WHERE tracker = ?")
-                ->execute([$tracker]);
-            
-            //refund scenario    
-            // if (!$allOurs) {
-            //     $pdo->prepare("UPDATE bookings SET status = 'refund_required' WHERE booking_id = ?")
-            //         ->execute([$bookingId]);
-
-            //     $pdo->prepare("
-            //     UPDATE trip_seats ts
-            //         JOIN booking_seats bs ON bs.trip_seat_id = ts.trip_seat_id
-            //         SET ts.status = 'available', ts.held_by = NULL, ts.locked_until = NULL
-            //     WHERE bs.booking_id = ? AND ts.status = 'hold' AND ts.held_by = ?
-            // ")->execute([$bookingId, $booking->hold_token]);
-
-            //     $pdo->commit();
-            //     error_log("[safepay] REFUND NEEDED: booking {$bookingId} paid but seats were taken");
-                
-            //     return 'refund_required';
-            // }
-
-            $pdo->prepare("
-                UPDATE trip_seats ts
-                    JOIN booking_seats bs ON bs.trip_seat_id = ts.trip_seat_id
-                    SET ts.status = 'booked', ts.held_by = NULL, ts.locked_until = NULL
-                WHERE bs.booking_id = ?
-            ")->execute([$bookingId]);
-
-            $pdo->prepare("
-                UPDATE bookings SET status = 'paid'
-                WHERE booking_id = ?
-            ")->execute([$bookingId]);
-
-            $pdo->commit();
-
-            return 'paid';
-        
-        } catch (\Throwable $e) {
-            if ($pdo->inTransaction()) {
-                $pdo->rollBack();
-            }
-            throw $e;
-        }
-    }
-
-    private function showResult(PDO $pdo, int $bookingId, string $tracker)
-    {
-        $stmt = $pdo->prepare("
-            SELECT b.booking_id, b.trip_id, b.status, b.amount, r.route_name, tr.departure_time
+        $stmt = $this->db->getConn()->prepare("
+            SELECT b.booking_id, b.user_id, b.order_ref,
+                   (SELECT p.tracker FROM payments p WHERE p.booking_id = b.booking_id ORDER BY p.payment_id DESC LIMIT 1) AS tracker
             FROM bookings b
-            JOIN trips tr ON tr.trip_id = b.trip_id
-            JOIN routes r ON r.route_id = tr.route_id
+            WHERE b.booking_id = ?
+        ");
+        $stmt->execute([$bookingId]);
+        $booking = $stmt->fetch();
+
+        if (!$booking || !$this->ownsBooking($booking)) {
+            return failTo('/trips', 'We could not find that booking.');
+        }
+
+        return $this->showResult($bookingId, (string) ($booking->order_ref ?: $booking->tracker));
+    }
+
+    private function showResult(int $bookingId, string $reference)
+    {
+        $pdo = $this->db->getConn();
+
+        $stmt = $pdo->prepare("
+            SELECT b.booking_id, b.trip_id, b.status, b.amount, b.payment_method, b.paid_at,
+                   r.route_name, s.stand_name, tr.departure_time,
+                   v.vehicle_name, v.vehicle_number
+            FROM bookings b
+            JOIN trips tr   ON tr.trip_id   = b.trip_id
+            JOIN routes r   ON r.route_id   = tr.route_id
+            JOIN stands s   ON s.stand_id   = tr.departure_stand_id
+            JOIN vehicles v ON v.vehicle_id = tr.vehicle_id
             WHERE b.booking_id = ?
         ");
         $stmt->execute([$bookingId]);
@@ -564,7 +577,9 @@ class HomeController
         loadView('payments/result', [
             'booking'     => $booking,
             'seatNumbers' => $stmt->fetchAll(PDO::FETCH_COLUMN),
-            'basketId'    => $tracker,   // shown as "Reference"
+            'tickets'     => $booking ? (new BookingService($pdo))->getTickets($bookingId) : [],
+            'basketId'    => $reference,   // shown as "Reference"
+            'support'     => (require basePath('config/voucher.php'))['support_number'] ?? '',
         ]);
     }
 
@@ -686,9 +701,127 @@ class HomeController
         }
 
         if ($method === 'voucher') {
-           redirect('/voucher?booking_id=' . $booking_id);
+            return $this->generateVoucher((int) $booking_id);
         }
 
+        return failTo('/trips', 'Please choose a payment method.');
+    }
+
+    /**
+     * Turn a pending booking into a voucher booking:
+     * voucher number, pay-by deadline, and seats held until that deadline.
+     */
+    private function generateVoucher(int $bookingId)
+    {
+        $conn   = $this->db->getConn();
+        $holder = holdToken();
+        $cfg    = require basePath('config/voucher.php');
+
+        $payHours   = (int) $cfg['pay_within_hours'];
+        $cutoffMins = (int) $cfg['departure_cutoff_minutes'];
+
+        if (!$bookingId) {
+            return failTo('/trips', 'This booking is no longer available.');
+        }
+
+        $conn->beginTransaction();
+
+        try {
+            $stmt = $conn->prepare("
+                SELECT
+                    b.booking_id, b.trip_id, b.user_id, b.status, b.payment_method,
+                    b.expires_at > NOW() AS still_held,
+                    LEAST(
+                        DATE_ADD(NOW(), INTERVAL {$payHours} HOUR),
+                        DATE_SUB(tr.departure_time, INTERVAL {$cutoffMins} MINUTE)
+                    ) AS deadline,
+                    TIMESTAMPDIFF(MINUTE, NOW(), LEAST(
+                        DATE_ADD(NOW(), INTERVAL {$payHours} HOUR),
+                        DATE_SUB(tr.departure_time, INTERVAL {$cutoffMins} MINUTE)
+                    )) AS minutes_to_pay
+                FROM bookings b
+                JOIN trips tr ON tr.trip_id = b.trip_id
+                WHERE b.booking_id = ?
+                FOR UPDATE
+            ");
+            $stmt->execute([$bookingId]);
+            $booking = $stmt->fetch();
+
+            if (!$booking || !$this->ownsBooking($booking)) {
+                $conn->rollBack();
+                return failTo('/trips', 'This booking is no longer available.');
+            }
+
+            $tripUrl = '/trip?id=' . (int) $booking->trip_id;
+
+            // Voucher already generated (back button / double submit): just show it
+            if ($booking->status === 'awaiting_payment' && $booking->payment_method === 'voucher') {
+                $conn->commit();
+                redirect('/voucher?booking_id=' . $bookingId);
+            }
+
+            if ($booking->status !== 'pending' || !$booking->still_held) {
+                $conn->rollBack();
+                return failTo($tripUrl, 'Your seat hold expired. Please choose your seats again.');
+            }
+
+            if ((int) $booking->minutes_to_pay < (int) $cfg['min_minutes_to_pay']) {
+                $conn->rollBack();
+                return failTo('/checkout/selection?booking_id=' . $bookingId . '&trip_id=' . (int) $booking->trip_id,
+                    'Departure is too close for voucher payment. Please pay online.');
+            }
+
+            // Every seat in the booking must still be held by this visitor
+            $stmt = $conn->prepare("
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(ts.status = 'hold' AND ts.held_by = ? AND ts.locked_until >= NOW()) AS held
+                FROM booking_seats bs
+                JOIN trip_seats ts ON ts.trip_seat_id = bs.trip_seat_id
+                WHERE bs.booking_id = ?
+                FOR UPDATE
+            ");
+            $stmt->execute([$holder, $bookingId]);
+            $count = $stmt->fetch();
+
+            if (!(int) $count->total || (int) $count->held !== (int) $count->total) {
+                $conn->rollBack();
+                return failTo($tripUrl, 'Your seats are no longer held. Please choose again.');
+            }
+
+            $voucherNumber = sprintf('VB-%s-%06d', date('ym'), $bookingId);
+
+            $conn->prepare("
+                UPDATE bookings
+                SET status = 'awaiting_payment',
+                    payment_method = 'voucher',
+                    order_ref = ?,
+                    expires_at = ?
+                WHERE booking_id = ?
+            ")->execute([$voucherNumber, $booking->deadline, $bookingId]);
+
+            // Keep the seats out of the socket server's expiry sweep until the deadline
+            $conn->prepare("
+                UPDATE trip_seats ts
+                JOIN booking_seats bs ON bs.trip_seat_id = ts.trip_seat_id
+                SET ts.locked_until = ?
+                WHERE bs.booking_id = ? AND ts.status = 'hold' AND ts.held_by = ?
+            ")->execute([$booking->deadline, $bookingId, $holder]);
+
+            $conn->commit();
+
+        } catch (\Throwable $e) {
+            if ($conn->inTransaction()) $conn->rollBack();
+            error_log('[voucher] generate failed for booking ' . $bookingId . ': ' . $e);
+            return failTo('/trips', 'Could not create your voucher. Please try again.');
+        }
+
+        // Remember every voucher this session created, so the customer can come back to it
+        $mine = Session::get('voucher_bookings', []);
+        $mine[] = $bookingId;
+        Session::set('voucher_bookings', array_values(array_unique($mine)));
+
+        redirect('/voucher?booking_id=' . $bookingId);
     }
 
 
@@ -697,6 +830,9 @@ class HomeController
 
         header('Content-Type: application/json');
 
+        $conn     = $this->db->getConn();
+        $uploaded = null;   // Cloudinary result, kept so we can clean up if the DB write fails
+
         try {
 
             if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
@@ -704,13 +840,45 @@ class HomeController
                 throw new Exception('Method not allowed');
             }
 
+            // 1. Booking checks first, so nothing reaches Cloudinary for a bad request
+            $bookingId = filter_input(INPUT_POST, 'booking_id', FILTER_VALIDATE_INT);
+            $booking   = $bookingId ? $this->findVoucherBooking($bookingId) : null;
+
+            if (!$booking || !$this->ownsBooking($booking)) {
+                http_response_code(404);
+                throw new Exception('Voucher not found');
+            }
+
+            if ($booking->status !== 'awaiting_payment' || (int) $booking->seconds_left <= 0) {
+                http_response_code(409);
+                throw new Exception('This voucher can no longer accept a receipt.');
+            }
+
+            if ($booking->review_status) {
+                http_response_code(409);
+                throw new Exception('A receipt was already submitted for this voucher.');
+            }
+
+            $reference = trim((string) ($_POST['reference'] ?? ''));
+            $paidWith  = trim((string) ($_POST['paid_with'] ?? ''));
+
+            if (mb_strlen($reference) > 64) {
+                http_response_code(400);
+                throw new Exception('Reference ID is too long');
+            }
+
+            if (!in_array($paidWith, ['', 'Bank transfer', 'Bank branch', 'Mobile banking', 'Other'], true)) {
+                http_response_code(400);
+                throw new Exception('Invalid payment method');
+            }
+
+            // 2. File checks
             if (!isset($_FILES['file'])) {
                 http_response_code(400);
                 throw new Exception('No file received');
             }
 
             $file = $_FILES['file'];
-            $bookingId = $_POST['booking_id'] ?? null;
 
             if ($file['error'] !== UPLOAD_ERR_OK) {
                 http_response_code(400);
@@ -738,8 +906,8 @@ class HomeController
                 throw new Exception('Invalid image format');
             }
 
-            // Upload to Cloudinary
-            $result = cloudinary()->uploadApi()->upload(
+            // 3. Upload to Cloudinary
+            $uploaded = cloudinary()->uploadApi()->upload(
                 $file['tmp_name'],
                 [
                     'folder' => 'my-app/uploads',
@@ -747,50 +915,111 @@ class HomeController
                 ]
             );
 
+            // 4. Record everything in one transaction
+            $cfg = require basePath('config/voucher.php');
 
-            $url = $result['secure_url'];
-            $publicId = $result['public_id'];
-            $format = $result['format'];
+            $conn->beginTransaction();
 
-            $stmt = $this->db->getConn()->prepare("
-                INSERT INTO attachments
-                (file_url, public_id, file_type)
-                VALUES (?, ?, ?)
+            // Re-check under lock, in case two tabs submit at the same time
+            $stmt = $conn->prepare("
+                SELECT b.status, b.amount, b.order_ref,
+                       b.expires_at > NOW() AS still_open,
+                       DATE_SUB(tr.departure_time, INTERVAL ? MINUTE) AS review_until
+                FROM bookings b
+                JOIN trips tr ON tr.trip_id = b.trip_id
+                WHERE b.booking_id = ?
+                FOR UPDATE
             ");
+            $stmt->execute([(int) $cfg['departure_cutoff_minutes'], $bookingId]);
+            $locked = $stmt->fetch();
 
-            $stmt->execute([
-                $url,
-                $publicId,
-                $format
+            $exists = $conn->prepare("SELECT 1 FROM payments WHERE tracker = ?");
+            $exists->execute([$locked->order_ref]);
+
+            if ($locked->status !== 'awaiting_payment' || !$locked->still_open || $exists->fetchColumn()) {
+                http_response_code(409);
+                throw new Exception('This voucher can no longer accept a receipt.');
+            }
+
+            $conn->prepare("
+                INSERT INTO attachments (file_url, public_id, file_type)
+                VALUES (?, ?, ?)
+            ")->execute([
+                $uploaded['secure_url'],
+                $uploaded['public_id'],
+                $uploaded['format']
             ]);
 
-
-            $stmt = $this->db->getConn()->prepare("
+            // Receipt is in: keep the seats held until the departure cut-off so admin has time to verify
+            $conn->prepare("
                 UPDATE bookings
                 SET attachment_public_id = ?,
-                    attachment_url = ?
+                    attachment_url = ?,
+                    transaction_id = ?,
+                    payment_response = ?,
+                    expires_at = ?
                 WHERE booking_id = ?
-            ");
-
-            $stmt->execute([
-                $result['public_id'],
-                $result['secure_url'],
+            ")->execute([
+                $uploaded['public_id'],
+                $uploaded['secure_url'],
+                $reference !== '' ? $reference : null,
+                json_encode([
+                    'paid_with'    => $paidWith ?: null,
+                    'reference'    => $reference ?: null,
+                    'submitted_at' => date('c'),
+                ]),
+                $locked->review_until,
                 $bookingId
             ]);
 
+            $conn->prepare("
+                UPDATE trip_seats ts
+                JOIN booking_seats bs ON bs.trip_seat_id = ts.trip_seat_id
+                SET ts.locked_until = ?
+                WHERE bs.booking_id = ? AND ts.status = 'hold'
+            ")->execute([$locked->review_until, $bookingId]);
 
+            $conn->prepare("
+                INSERT INTO payments (booking_id, gateway, tracker, amount, status)
+                VALUES (?, 'voucher', ?, ?, 'under_review')
+            ")->execute([$bookingId, $locked->order_ref, $locked->amount]);
+
+            $conn->commit();
 
             echo json_encode([
                 'success' => true,
-                'message' => 'File uploaded successfully',
+                'message' => 'Receipt submitted for review',
                 'data' => [
-                    'url' => $result['secure_url'],
-                    'public_id' => $result['public_id'],
-                    'format' => $result['format']
+                    'url' => $uploaded['secure_url'],
+                    'public_id' => $uploaded['public_id'],
+                    'format' => $uploaded['format']
                 ]
             ]);
-            
-        } catch (Exception $e) {
+
+        } catch (\Throwable $e) {
+
+            if ($conn->inTransaction()) {
+                $conn->rollBack();
+            }
+
+            // Don't leave an orphaned file in Cloudinary if we couldn't record it
+            if ($uploaded) {
+                try {
+                    cloudinary()->uploadApi()->destroy($uploaded['public_id']);
+                } catch (\Throwable $ignored) {
+                }
+            }
+
+            $message = $e->getMessage();
+
+            if ($e instanceof \PDOException && $e->getCode() === '23000') {
+                // transaction_id is UNIQUE: same bank reference already used
+                http_response_code(409);
+                $message = 'This reference ID has already been used on another booking.';
+            } elseif ($e instanceof \PDOException || !$e instanceof Exception) {
+                error_log('[voucher] upload failed: ' . $e);
+                $message = 'Could not save your receipt. Please try again.';
+            }
 
             if (http_response_code() < 400) {
                 http_response_code(500);
@@ -798,7 +1027,7 @@ class HomeController
 
             echo json_encode([
                 'success' => false,
-                'message' => $e->getMessage()
+                'message' => $message
             ]);
         }
     }

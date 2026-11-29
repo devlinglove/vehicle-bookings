@@ -236,7 +236,7 @@ class SafePay
     private function storePayment(int $id, int $fare, string $token){
         $stmt = 
             $this->db->getConn()->prepare("
-                INSERT INTO payment (booking_id, gateway, tracker, amount, status)
+                INSERT INTO payments (booking_id, gateway, tracker, amount, status)
                 VALUES (?, 'safepay', ?, ?, 'pending')
             ");
 

@@ -8,6 +8,9 @@ use Framework\Session;
 Session::start();
 
 require('helpers.php');
+
+// A session whose user/admin was deleted must not stay logged in
+Framework\Middleware\Authorize::dropStaleLogins();
 //require('bootstrap.php');
 
 require basePath('Framework/Router.php');
